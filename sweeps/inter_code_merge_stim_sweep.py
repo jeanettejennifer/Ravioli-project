@@ -1,4 +1,4 @@
-"""Stim sweeps for inter-code logical merges between two BB-code gadgets.
+"""Stim sweeps for inter-code logical merges between two CSS-code gadgets.
 
 The same implementation supports ZZ and XX logical merges via ``logical_basis``.
 Qubit order follows ``merge_code_stabilizers``:
@@ -26,10 +26,10 @@ def basis_name(basis):
 
 def get_PCMs(H):
     H = np.asarray(H, dtype=np.uint8)
-    n_rows, n_cols = H.shape
-    n_data = n_cols // 2
-    n_checks = n_rows // 2
-    return H[:n_checks, :n_data], H[n_checks:, n_data:]
+    hx, hz = np.hsplit(H, 2)
+    if np.any(hx.any(axis=1) & hz.any(axis=1)):
+        raise ValueError("Expected a CSS matrix with separate X and Z generators")
+    return hx[hx.any(axis=1)], hz[hz.any(axis=1)]
 
 
 def pauli_string_on_qubits(pauli, qubits, n_qubits):
@@ -57,9 +57,9 @@ def get_deformed_checks(BB_code, logical_basis=Pauli.Z, logical_index=0, shuttli
     )
 
 
-def make_merge(BB_code, logical1_index=0, logical2_index=0, logical_basis=Pauli.Z, shuttling_threshold=2, plot=False):
+def make_merge(BB_code, logical1_index=0, logical2_index=0, logical_basis=Pauli.Z, shuttling_threshold=2, plot=False, *, code2=None):
     tri1 = get_deformed_checks(BB_code, logical_basis, logical1_index, shuttling_threshold)
-    tri2 = get_deformed_checks(BB_code, logical_basis, logical2_index, shuttling_threshold)
+    tri2 = get_deformed_checks(BB_code if code2 is None else code2, logical_basis, logical2_index, shuttling_threshold)
     return merge_code_stabilizers(
         tri_def1=tri1,
         tri_def2=tri2,
@@ -90,31 +90,23 @@ def make_x_merge(BB_code, logical1_index=0, logical2_index=0, shuttling_threshol
     )
 
 
-def prepare_two_logical_patches(BB_code, merged, logical_basis=Pauli.Z):
-    """Prepare both BB patches in the requested logical eigenbasis.
+def prepare_two_logical_patches(BB_code, merged, logical_basis=Pauli.Z, *, code2=None):
+    """Prepare each code in the requested logical eigenbasis.
 
     For ZZ merges, edge/adapter qubits are prepared in |+> because cycle checks
     are X-type. For XX merges, edge/adapter qubits are prepared in |0> because
     cycle checks are Z-type.
     """
-    Hx, Hz = get_PCMs(BB_code.matrix)
     n_total = int(merged["n_total_qubits"])
     patch2_offset = int(merged["patch2_offset"])
     logical_pauli = basis_name(logical_basis)
 
     stabilizers = []
-    for row in Hx:
-        q = np.flatnonzero(row)
-        stabilizers.append(pauli_string_on_qubits("X", q, n_total))
-        stabilizers.append(pauli_string_on_qubits("X", patch2_offset + q, n_total))
-    for row in Hz:
-        q = np.flatnonzero(row)
-        stabilizers.append(pauli_string_on_qubits("Z", q, n_total))
-        stabilizers.append(pauli_string_on_qubits("Z", patch2_offset + q, n_total))
-    for logical in BB_code.get_logical_ops(logical_basis):
-        q = np.flatnonzero(np.asarray(logical, dtype=np.uint8))
-        stabilizers.append(pauli_string_on_qubits(logical_pauli, q, n_total))
-        stabilizers.append(pauli_string_on_qubits(logical_pauli, patch2_offset + q, n_total))
+    for code, offset in [(BB_code, 0), (BB_code if code2 is None else code2, patch2_offset)]:
+        hx, hz = get_PCMs(code.matrix)
+        for pauli, rows in [("X", hx), ("Z", hz), (logical_pauli, code.get_logical_ops(logical_basis))]:
+            for row in rows:
+                stabilizers.append(pauli_string_on_qubits(pauli, offset + np.flatnonzero(row), n_total))
 
     circuit = stim.Tableau.from_stabilizers(
         stabilizers,
@@ -210,30 +202,30 @@ def add_record_comparison_detectors(circuit, previous, current):
         circuit.append("DETECTOR", [rec_abs(circuit, old), rec_abs(circuit, new)])
 
 
-def normal_bb_checks_and_ancillas(BB_code, merged):
+def normal_bb_checks_and_ancillas(BB_code, merged, *, code2=None):
     Hx, Hz = get_PCMs(BB_code.matrix)
+    hx2, hz2 = get_PCMs((BB_code if code2 is None else code2).matrix)
     width = int(merged["n_h_qubits"])
     patch2_offset = int(merged["patch2_offset"])
 
     x_checks = np.vstack([
         shift_check_matrix(Hx, width, 0),
-        shift_check_matrix(Hx, width, patch2_offset),
+        shift_check_matrix(hx2, width, patch2_offset),
     ])
     z_checks = np.vstack([
         shift_check_matrix(Hz, width, 0),
-        shift_check_matrix(Hz, width, patch2_offset),
+        shift_check_matrix(hz2, width, patch2_offset),
     ])
 
-    x_ancillas = {}
-    z_ancillas = {}
-    n_x = Hx.shape[0]
-    n_z = Hz.shape[0]
-    for row in range(n_x):
-        x_ancillas[row] = merged["patch1"]["bb_x_to_ancilla"][row]
-        x_ancillas[n_x + row] = merged["patch2"]["bb_x_to_ancilla"][row]
-    for row in range(n_z):
-        z_ancillas[row] = merged["patch1"]["bb_z_to_ancilla"][row]
-        z_ancillas[n_z + row] = merged["patch2"]["bb_z_to_ancilla"][row]
+    def joined_ancillas(kind, n1, n2):
+        key = f"bb_{kind}_to_ancilla"
+        return dict(enumerate(
+            [merged["patch1"][key][i] for i in range(n1)] +
+            [merged["patch2"][key][i] for i in range(n2)]
+        ))
+
+    x_ancillas = joined_ancillas("x", len(Hx), len(hx2))
+    z_ancillas = joined_ancillas("z", len(Hz), len(hz2))
     return x_checks, z_checks, x_ancillas, z_ancillas
 
 
@@ -369,17 +361,19 @@ def merged_measurement_circuit(
     shuttling_threshold=2,
     noise_model="code-capacity",
     plot_merge=False,
+    *,
+    code2=None,
+    merged=None,
 ):
-    """Measure a joint logical product between two BB code blocks."""
-    merged = make_merge(
-        BB_code,
-        logical1_index=logical1_index,
-        logical2_index=logical2_index,
-        logical_basis=logical_basis,
-        shuttling_threshold=shuttling_threshold,
-        plot=plot_merge,
-    )
-    circuit = prepare_two_logical_patches(BB_code, merged, logical_basis)
+    """Measure a joint product; omit code2 for two copies of BB_code."""
+    if rounds < 1:
+        raise ValueError("At least one normal and one merged round are required")
+    if merged is None:
+        merged = make_merge(
+            BB_code, logical1_index, logical2_index, logical_basis,
+            shuttling_threshold, plot_merge, code2=code2,
+        )
+    circuit = prepare_two_logical_patches(BB_code, merged, logical_basis, code2=code2)
 
     if noise_model == "code-capacity":
         p_reset_flip = p_after_clifford_depolarize = p_measurement_flip = 0.0
@@ -388,7 +382,7 @@ def merged_measurement_circuit(
     else:
         raise ValueError("noise_model must be 'code-capacity' or 'circuit-level'")
 
-    normal_x, normal_z, normal_x_ancillas, normal_z_ancillas = normal_bb_checks_and_ancillas(BB_code, merged)
+    normal_x, normal_z, normal_x_ancillas, normal_z_ancillas = normal_bb_checks_and_ancillas(BB_code, merged, code2=code2)
     previous_normal = None
     current_normal = None
     for _ in range(int(rounds)):
@@ -486,6 +480,9 @@ def estimate_merge_error_rate(
     shuttling_threshold=2,
     noise_model="code-capacity",
     num_workers=1,
+    *,
+    code2=None,
+    merged=None,
 ):
     circuit, merged = merged_measurement_circuit(
         BB_code,
@@ -496,6 +493,8 @@ def estimate_merge_error_rate(
         logical_basis=logical_basis,
         shuttling_threshold=shuttling_threshold,
         noise_model=noise_model,
+        code2=code2,
+        merged=merged,
     )
     circuit.detector_error_model(decompose_errors=True, ignore_decomposition_failures=True)
 
@@ -567,6 +566,8 @@ def run_merge_sweep(
     shuttling_threshold=2,
     noise_model="code-capacity",
     num_workers=1,
+    *,
+    code2=None,
 ):
     raw = []
     decoded = []
@@ -574,6 +575,7 @@ def run_merge_sweep(
     last_merged = None
     name = basis_name(logical_basis)
     label = f"{name}{logical1_index}{name}{logical2_index}"
+    merged = make_merge(BB_code, logical1_index, logical2_index, logical_basis, shuttling_threshold, code2=code2)
     for p in ps:
         r, d, last_circuit, last_merged = estimate_merge_error_rate(
             BB_code,
@@ -586,6 +588,8 @@ def run_merge_sweep(
             shuttling_threshold=shuttling_threshold,
             noise_model=noise_model,
             num_workers=num_workers,
+            code2=code2,
+            merged=merged,
         )
         raw.append(r)
         decoded.append(d)

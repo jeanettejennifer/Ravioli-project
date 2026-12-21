@@ -12,6 +12,7 @@ from typing import Dict, Iterable, List, Tuple
 
 import networkx as nx
 import numpy as np
+from galois import GF2
 
 from deformation.graph_helper_functions import (
     find_short_cycle_basis,
@@ -289,49 +290,32 @@ def compile_copy_columns_to_fixed(M, old_to_fixed, width=None):
     return out
 
 
-def compile_cycle_vertices_to_edge_qubits(cycle_vertices, pair_to_qubit):
-    edge_qubits = []
-    vertices = list(cycle_vertices)
-    for a, b in zip(vertices, vertices[1:] + vertices[:1]):
-        pair = tuple(sorted((int(a), int(b))))
-        q = pair_to_qubit.get(pair)
-        if q is None:
-            return None
-        edge_qubits.append(int(q))
-    return edge_qubits
-
-
 def compile_recompute_cycle_basis_from_fixed_edges(fixed_edge_qubits, template, width=None):
-    """Compute simple cycle checks from the placed fixed-gadget edge graph.
-
-    The old routed cycle rows can contain interior edges.  This recomputes the
-    gadget cycle checks after placement as a graph cycle basis over the fixed
-    triangular-lattice edge graph.  Each row is therefore only the boundary of a
-    simple cycle in the placed graph.
-    """
+    """Unweighted minimum cycle basis with a separate column for each physical edge."""
     if width is None:
         width = int(template.n_h_qubits)
     G = nx.Graph()
-    pair_to_qubit = {}
+    cycles = []
     for q in sorted(set(int(q) for q in fixed_edge_qubits)):
-        if q not in template.edge_qubit_to_vertices:
-            continue
-        a, b = template.edge_qubit_to_vertices[q]
-        G.add_edge(int(a), int(b), qubit=int(q))
-        pair_to_qubit[tuple(sorted((int(a), int(b))))] = int(q)
+        a, b = map(int, template.edge_qubit_to_vertices[q])
+        if G.has_edge(a, b):
+            # Keep the existing routing representative (the last edge), but do
+            # not lose the independent two-edge cycle when replacing it.
+            cycles.append(([a, b], [G[a][b]["qubit"], q]))
+        G.add_edge(a, b, qubit=q)
 
-    cycles = nx.minimum_cycle_basis(G)
+    for vertices in nx.minimum_cycle_basis(G):
+        boundary = list(zip(vertices, vertices[1:] + vertices[:1]))
+        if not all(G.has_edge(a, b) for a, b in boundary):
+            # NetworkX need not order the vertices. An unweighted minimum
+            # basis cycle has no chord, so its induced subgraph is the cycle.
+            boundary = nx.find_cycle(G.subgraph(vertices))
+        cycles.append(([a for a, _ in boundary], [G[a][b]["qubit"] for a, b in boundary]))
+
     rows = []
     metadata = []
-    seen = set()
-    for cycle in cycles:
-        edge_qubits = compile_cycle_vertices_to_edge_qubits(cycle, pair_to_qubit)
-        if not edge_qubits:
-            continue
+    for cycle, edge_qubits in cycles:
         key = tuple(sorted(edge_qubits))
-        if key in seen:
-            continue
-        seen.add(key)
         row = np.zeros(width, dtype=np.uint8)
         row[list(key)] = 1
         rows.append(row)
@@ -573,6 +557,29 @@ def compile_partition_cycle_rows_by_shuttles(H_cycles, cycle_sources, shuttling_
     return H_floor, floor_sources, H_shuttle, shuttle_sources
 
 
+def compile_finalize_split_cycles(rows, sources, graph_data, template):
+    """Keep the split checks when they are a basis of the final physical graph."""
+    edges = graph_data["auxiliary_graph_incidence_edge_qubits"]
+    incidence = graph_data["auxiliary_graph_incidence_matrix"]
+    graph = graph_data["auxiliary_graph_igraph"]
+    required = len(edges) - graph.vcount() + len(graph.components())
+
+    def is_basis(rows):
+        on_edges = rows[:, edges]
+        return (len(rows) == required
+                and np.count_nonzero(rows) == np.count_nonzero(on_edges)
+                and not np.any((incidence @ on_edges.T) % 2)
+                and np.linalg.matrix_rank(GF2(on_edges)) == required)
+
+    if not is_basis(rows):
+        # A chord path can meet other materialized vertices along the way:
+        # splitting one parent into two then misses other new cycles.
+        rows, sources = compile_recompute_cycle_basis_from_fixed_edges(edges, template, rows.shape[1])
+        if not is_basis(rows):
+            raise ValueError(f"Cycle checks do not form the required rank-{required} physical cycle basis")
+    return rows, sources
+
+
 def compile_cycle_rows_are_simple_boundaries(H_cycle_fixed, template):
     checks = []
     for row in np.asarray(H_cycle_fixed, dtype=np.uint8):
@@ -632,6 +639,7 @@ def compile_fixed_auxiliary_graph_data(edge_qubits, template):
         for q in edge_qubits
     ]
 
+    # Routing selects one qubit per hop; incidence and igraph retain parallel edges.
     nx_graph = nx.Graph()
     nx_graph.add_nodes_from(range(len(vertex_qubits)))
     for vertex_id, qubit in enumerate(vertex_qubits):
@@ -2473,6 +2481,9 @@ def compile_compile_layout_to_fixed_gadget(
         max_cycle_weight=max_vertex_degree if floor_cycle_max_weight is None else floor_cycle_max_weight,
         max_vertex_degree=max_vertex_degree,
     )
+    fixed_edge_qubits_used = sorted(set(floor_edge_qubits_used) | set(shuttling_edge_qubits_used))
+    auxiliary_graph_data = compile_fixed_auxiliary_graph_data(fixed_edge_qubits_used, template)
+    H_cycles, cycle_sources = compile_finalize_split_cycles(H_cycles, cycle_sources, auxiliary_graph_data, template)
     H_floor_cycles, floor_cycle_sources, H_shuttling_cycles, shuttling_cycle_sources = compile_partition_cycle_rows_by_shuttles(
         H_cycles,
         cycle_sources,
@@ -2490,7 +2501,6 @@ def compile_compile_layout_to_fixed_gadget(
         int(basis_new_row_offset + row): int(qubit)
         for row, qubit in vertex_row_to_check_qubit.items()
     }
-    fixed_edge_qubits_used = sorted(set(floor_edge_qubits_used) | set(shuttling_edge_qubits_used))
     H_basis_def = np.vstack([H_basis_old, H_basis_new]) % 2
     if H_shuttling_cycles.shape[0]:
         H_opp_new = np.vstack([H_floor_cycles, H_shuttling_cycles]).astype(np.uint8)
@@ -2579,7 +2589,6 @@ def compile_compile_layout_to_fixed_gadget(
             port_label_to_vertex_row[int(label)] = int(row)
 
     unused_edge_qubits = sorted(set(template.edge_qubits) - set(floor_edge_qubits_used))
-    auxiliary_graph_data = compile_fixed_auxiliary_graph_data(fixed_edge_qubits_used, template)
     vertex_qubit_to_vertex_id = auxiliary_graph_data["vertex_qubit_to_vertex_id"]
     abstract_vertex_to_fixed_vertex_qubit = {
         int(v): int(q)
@@ -2702,6 +2711,28 @@ def compile_compile_layout_to_fixed_gadget(
     }
 
 
+def compile_validate_logical_measurement(fixed):
+    """Check the CSS code on data and used edges, not reserved template slots."""
+    n_data = fixed["n_data"]
+    active = list(range(n_data)) + fixed["fixed_edge_qubits_used"]
+    basis = fixed["H_basis"][:, active]
+    opposite = fixed["H_opposite_basis"][:, active]
+    if np.any((basis @ opposite.T) % 2):
+        raise ValueError("Deformed basis and opposite checks anticommute")
+    rows = fixed["logical_observable_vertex_rows"]
+    reported = np.bitwise_xor.reduce(fixed["gadget_H_basis"][rows], axis=0, initial=0)
+    if not np.array_equal(reported, fixed["logical_full"]):
+        raise ValueError("Vertex checks do not reconstruct the target data logical")
+
+    def rank(matrix):
+        return int(np.linalg.matrix_rank(GF2(matrix)))
+
+    k = n_data - rank(fixed["BB_H_basis"][:, :n_data]) - rank(fixed["BB_H_opposite"][:, :n_data])
+    k_deformed = len(active) - rank(basis) - rank(opposite)
+    if k_deformed != k - 1:
+        raise ValueError(f"Single-logical deformation encodes {k_deformed} qubits, expected {k - 1}")
+
+
 def deform_logical_to_tri_lattice(
     deformation_result,
     basis=None,
@@ -2777,6 +2808,7 @@ def deform_logical_to_tri_lattice(
         fixed["vertex_row_to_check_qubit"],
         fixed["n_h_qubits"],
     ))
+    compile_validate_logical_measurement(fixed)
 
     result = {
         "coords": template.coords,

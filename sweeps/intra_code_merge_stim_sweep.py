@@ -261,17 +261,16 @@ def intra_merge_measurement_circuit(
     shuttling_threshold=2,
     noise_model="code-capacity",
     plot_merge=False,
+    *,
+    merged=None,
     **merge_kwargs,
 ):
     """Measure a product of several same-basis logicals in one BB code block."""
-    merged = make_intra_merge(
-        BB_code,
-        logical_indices=logical_indices,
-        logical_basis=logical_basis,
-        shuttling_threshold=shuttling_threshold,
-        plot=plot_merge,
-        **merge_kwargs,
-    )
+    if merged is None:
+        merged = make_intra_merge(
+            BB_code, logical_indices=logical_indices, logical_basis=logical_basis,
+            shuttling_threshold=shuttling_threshold, plot=plot_merge, **merge_kwargs,
+        )
     circuit = prepare_logical_merge_state(BB_code, merged, logical_basis)
 
     if noise_model == "code-capacity":
