@@ -1,0 +1,20 @@
+# Simulation and decoding
+qldpc==0.2.8
+stim==1.16.0
+sinter==1.15.0
+stimbposd==0.2.0
+ldpc==2.4.1
+
+# Graph construction, numerical analysis, and plotting
+galois
+igraph
+matplotlib
+networkx
+numpy<2.5  # qldpc 0.2.8 subclasses numpy.typing.NDArray at import time.
+pandas
+scipy
+sympy
+
+# Notebook kernel and tests
+ipykernel
+pytest
