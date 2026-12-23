@@ -92,7 +92,7 @@ class PaperRun:
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"{name}: {len(tasks)} tasks, up to {self.workers} workers; checkpoint {path}", flush=True)
         stats = sinter.collect(
-            tasks=tasks, num_workers=min(self.workers, len(tasks)), decoders=[],
+            tasks=tasks, num_workers=self.workers, decoders=[],
             custom_decoders={"bposd": bposd_decoder()}, max_errors=self.max_errors,
             save_resume_filepath=path,
         )
@@ -101,9 +101,12 @@ class PaperRun:
         current = [by_id[i] for i in ids]
         if any(s.shots <= s.discards for s in current):
             raise ValueError(f"{name}: no usable samples for one or more points")
-        few = sum(s.decoder == "bposd" and s.errors < 25 for s in current)
-        if few:
-            print(f"{few} decoded point(s) have fewer than 25 failures; inspect counts before fitting.")
+        for s in current:
+            if s.decoder == "bposd":
+                n = s.shots - s.discards
+                note = " (<25 decoded failures)" if s.errors < 25 else ""
+                print(f"  p={s.json_metadata['p']:.3g}: decoded={s.errors/n:.4g} "
+                      f"({s.errors:,}/{n:,}){note}", flush=True)
         return current
 
     def figure(self, fig, name):
@@ -161,27 +164,24 @@ def finish_axes(ax, ps, title):
 
 
 def plot_rates(run, name, stats, title, *, averages=False):
+    decoded = [s for s in stats if s.decoder == "bposd"]
+    if not decoded:
+        raise ValueError("No BPOSD-decoded statistics to plot")
     fig, ax = plt.subplots(figsize=(7.8, 4.9))
-    for i, curve in enumerate(dict.fromkeys(s.json_metadata["curve"] for s in stats)):
+    for i, curve in enumerate(dict.fromkeys(s.json_metadata["curve"] for s in decoded)):
         color = COLORS[i % len(COLORS)]
-        for decoder in ("vacuous", "bposd"):
-            raw = decoder == "vacuous"
-            ps, errors, shots = series(stats, curve, decoder)
-            rate = errors / shots
-            label = (None if raw else curve) if averages else f"{curve} {'raw' if raw else 'decoded'}"
-            ax.loglog(ps, np.where(errors, rate, np.nan), "--." if raw else "-o",
-                      color=color, alpha=0.5 if raw else 0.9, ms=3,
-                      label=label)
-            zero = errors == 0
-            if np.any(zero):
-                # Exact one-sided 95% binomial upper limit, not a measured nonzero rate.
-                ax.scatter(ps[zero], -np.expm1(np.log(.05) / shots[zero]), marker="v",
-                           facecolors="none", edgecolors=color, s=22)
+        ps, errors, shots = series(decoded, curve, "bposd")
+        ax.loglog(ps, np.where(errors, errors / shots, np.nan), "o-",
+                  color=color, alpha=0.9, ms=3, label=curve)
+        zero = errors == 0
+        if np.any(zero):
+            # Exact one-sided 95% binomial upper limit, not a measured nonzero rate.
+            ax.scatter(ps[zero], -np.expm1(np.log(.05) / shots[zero]), marker="v",
+                       facecolors="none", edgecolors=color, s=22)
     if averages:
-        for decoder, ls, label in [("vacuous", "--", "Mean raw"), ("bposd", "-", "Mean decoded")]:
-            ps, rate = mean_curve(stats, decoder)
-            ax.loglog(ps, np.where(rate > 0, rate, np.nan), ls, color="black", lw=2.7, label=label)
-    if any(s.errors == 0 for s in stats):
+        ps, rate = mean_curve(decoded, "bposd")
+        ax.loglog(ps, np.where(rate > 0, rate, np.nan), "-", color="black", lw=2.7, label="Mean decoded")
+    if any(s.errors == 0 for s in decoded):
         ax.plot([], [], "kv", mfc="none", ms=5, label="0 failures: 95% upper limit")
     finish_axes(ax, ps, title)
     run.figure(fig, name)
@@ -190,9 +190,7 @@ def plot_rates(run, name, stats, title, *, averages=False):
 def plot_comparison(run, name, direct, gadget, title):
     fig, ax = plt.subplots(figsize=(7.8, 4.9))
     for stats, color, label in [(direct, COLORS[0], "Direct"), (gadget, COLORS[1], "Gadget")]:
-        for decoder, ls, kind in [("vacuous", "--", "raw"), ("bposd", "-", "decoded")]:
-            ps, rate = mean_curve(stats, decoder)
-            ax.loglog(ps, np.where(rate > 0, rate, np.nan), marker="o", ms=3, ls=ls,
-                      color=color, label=f"{label}, mean {kind}")
+        ps, rate = mean_curve(stats, "bposd")
+        ax.loglog(ps, np.where(rate > 0, rate, np.nan), "o-", color=color, ms=3, label=f"{label}, mean decoded")
     finish_axes(ax, ps, title)
     run.figure(fig, name)
